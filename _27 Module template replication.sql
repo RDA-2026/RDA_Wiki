@@ -1,6 +1,21 @@
 /* =====================================================================
    Module template replication
    ---------------------------------------------------------------------
+   Introduction
+   Creates a new module template as a copy of an existing one, so a
+   template does not have to be rebuilt by hand or loaded from a staging
+   table. The source template is read from iso_core.t_module and
+   iso_core.t_module_definition (plus their translations, phases, mobile
+   definitions, solution map and dependents) and sent to
+   iso_core.spe_module as <iso><item>...</item></iso> XML.
+
+   How to use
+   1. Set @sourcemoduleid (template to copy) and @newmodulename.
+   2. Run with @pass = 1, @debug = 1 to inspect the XML, then @debug = 0.
+   3. Run again with @pass = 2 (same parameters) to copy the dependents.
+   4. Run with @pass = 3 to verify the clone (read-only, see below).
+
+   Details
    Clone an existing module template (@sourcemoduleid) into a NEW module
    template (@newmodulename) by feeding iso_core.spe_module with XML that
    is built straight from the iso_core tables. No staging table.
@@ -27,7 +42,14 @@
                 replaced with the GUID of the matching new row (matched by
                 definition idx and phase_number)
 
-   @debug = 1 shows the XML only, @debug = 0 executes spe_module.
+   @pass = 3  verification only, nothing is sent to spe_module
+              - row counts per table, source against new module
+              - integrity checks (all must be 0): source idx missing, references
+                that still point at the source module, visible / readonly /
+                mandatory differences per definition idx and phase
+              - result column [status] shows OK or MISMATCH per line
+
+   @debug = 1 shows the XML only, @debug = 0 executes spe_module (pass 1 and 2).
 
    Not copied: search default values (search/item/default).
    identifier and attributeid are ignored by design.
@@ -37,12 +59,14 @@ drop table if exists #guidmap
 drop table if exists #trigger
 drop table if exists #pfgroup
 drop table if exists #modattr
+drop table if exists #check
 
 declare
+
 	@sourcemoduleid uniqueidentifier = 'b1d9f689-5276-4956-9ab4-199bd049e2fa'
 	,@newmodulename nvarchar(255) = N'Security Risk Management Replicated'
-	,@pass int = 1
-	,@debug int = 0
+	,@pass int = 3
+	,@debug int = 1
 	,@requestinguserid uniqueidentifier = 'A0F23DB3-E96A-4E31-9C0A-B411663FCCA0'
 	,@sessionuserid uniqueidentifier
 	,@sessionid uniqueidentifier
@@ -93,8 +117,8 @@ from iso_core.t_module_translation mt
 where mt.[name] = @newmodulename
 and mt.moduleid <> @sourcemoduleid;
 
-if @pass not in (1, 2)
-	throw 50000, N'@pass must be 1 or 2', 1;
+if @pass not in (1, 2, 3)
+	throw 50000, N'@pass must be 1, 2 or 3', 1;
 
 if not exists (select 1 from iso_core.t_module where id = @sourcemoduleid)
 	throw 50000, N'source module not found', 1;
@@ -102,10 +126,11 @@ if not exists (select 1 from iso_core.t_module where id = @sourcemoduleid)
 if @pass = 1 and @newmoduleid is not null
 	throw 50000, N'a module with @newmodulename already exists, run @pass = 2 or choose another name', 1;
 
-if @pass = 2 and @newmoduleid is null
+if @pass in (2, 3) and @newmoduleid is null
 	throw 50000, N'new module not found, run @pass = 1 first', 1;
 
 if @pass = 2
+and @debug = 0
 and (
 	exists (select 1 from iso_core.t_module_trigger where moduleid = @newmoduleid)
 	or exists (select 1 from iso_core.t_module_attribute where moduleid = @newmoduleid)
@@ -143,6 +168,367 @@ and (
 -- pass 1 reads the source module, pass 2 reads the new module (real ids + rv)
 select
 	@coremoduleid = case when @pass = 1 then @sourcemoduleid else @newmoduleid end;
+
+-- ---------------------------------------------------------------------
+-- pass 3: verification only, nothing is sent to spe_module
+-- ---------------------------------------------------------------------
+if @pass = 3
+begin
+	create table #check (
+		item nvarchar(80)
+		,src int
+		,tgt int
+	)
+
+	-- row counts per table, source (side 1) against new (side 2)
+	;with m as (
+		select
+			1 as side
+			,@sourcemoduleid as id
+		union all
+		select
+			2
+			,@newmoduleid
+	)
+	,c as (
+		select m.side, N'01 module translation' as item, count(*) as n
+		from m
+		join iso_core.t_module_translation x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'02 solution map', count(*)
+		from m
+		join iso_core.t_solution_map x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'03 definition', count(*)
+		from m
+		join iso_core.t_module_definition x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'04 definition (search)', count(*)
+		from m
+		join iso_core.t_module_definition x
+		on x.moduleid = m.id
+		where x.search_order is not null
+		group by m.side
+
+		union all
+		select m.side, N'05 definition (result)', count(*)
+		from m
+		join iso_core.t_module_definition x
+		on x.moduleid = m.id
+		where x.result_order is not null
+		group by m.side
+
+		union all
+		select m.side, N'06 definition translation', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_translation x
+		on x.moduledefinitionid = d.id
+		group by m.side
+
+		union all
+		select m.side, N'07 definition translation default', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_translation t
+		on t.moduledefinitionid = d.id
+		join iso_core.t_module_definition_translation_default x
+		on x.moduledefinitiontranslationid = t.id
+		group by m.side
+
+		union all
+		select m.side, N'08 phase', count(*)
+		from m
+		join iso_core.t_module_process_flow x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'09 phase translation', count(*)
+		from m
+		join iso_core.t_module_process_flow p
+		on p.moduleid = m.id
+		join iso_core.t_module_process_flow_translation x
+		on x.processflowid = p.id
+		group by m.side
+
+		union all
+		select m.side, N'10 phase definition', count(*)
+		from m
+		join iso_core.t_module_process_flow p
+		on p.moduleid = m.id
+		join iso_core.t_module_process_flow_definition x
+		on x.processflowid = p.id
+		group by m.side
+
+		union all
+		select m.side, N'11 mobile phase definition', count(*)
+		from m
+		join iso_core.t_module_process_flow p
+		on p.moduleid = m.id
+		join iso_core.t_mobile_process_flow_definition x
+		on x.processflowid = p.id
+		group by m.side
+
+		union all
+		select m.side, N'12 process flow group', count(*)
+		from m
+		join iso_core.t_module_process_flow p
+		on p.moduleid = m.id
+		join iso_core.ModuleProcessFlowGroup x
+		on x.ProcessFlowId = p.id
+		group by m.side
+
+		union all
+		select m.side, N'13 process flow group condition', count(*)
+		from m
+		join iso_core.t_module_process_flow p
+		on p.moduleid = m.id
+		join iso_core.ModuleProcessFlowGroup g
+		on g.ProcessFlowId = p.id
+		join iso_core.ModuleProcessFlowGroupCondition x
+		on x.ProcessFlowGroupId = g.Id
+		group by m.side
+
+		union all
+		select m.side, N'14 databinding', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_data_binding x
+		on x.moduledefinitionid = d.id
+		group by m.side
+
+		union all
+		select m.side, N'15 formula control', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_formula_control x
+		on x.moduledefinitionid = d.id
+		group by m.side
+
+		union all
+		select m.side, N'16 definition property', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_property x
+		on x.moduledefinitionid = d.id
+		group by m.side
+
+		union all
+		select m.side, N'17 definition attribute', count(*)
+		from m
+		join iso_core.t_module_definition d
+		on d.moduleid = m.id
+		join iso_core.t_module_definition_attribute x
+		on x.moduledefinitionid = d.id
+		group by m.side
+
+		union all
+		select m.side, N'18 module attribute', count(*)
+		from m
+		join iso_core.t_module_attribute x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'19 trigger', count(*)
+		from m
+		join iso_core.t_module_trigger x
+		on x.moduleid = m.id
+		group by m.side
+
+		union all
+		select m.side, N'20 trigger control', count(*)
+		from m
+		join iso_core.t_module_trigger t
+		on t.moduleid = m.id
+		join iso_core.t_module_trigger_control x
+		on x.moduletriggerid = t.id
+		group by m.side
+
+		union all
+		select m.side, N'21 trigger condition', count(*)
+		from m
+		join iso_core.t_module_trigger t
+		on t.moduleid = m.id
+		join iso_core.t_module_trigger_condition x
+		on x.moduletriggerid = t.id
+		group by m.side
+
+		union all
+		select m.side, N'22 trigger action', count(*)
+		from m
+		join iso_core.t_module_trigger t
+		on t.moduleid = m.id
+		join iso_core.t_module_trigger_action x
+		on x.moduletriggerid = t.id
+		group by m.side
+	)
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		c.item
+		,isnull(sum(case when c.side = 1 then c.n end), 0)
+		,isnull(sum(case when c.side = 2 then c.n end), 0)
+	from c
+	group by c.item
+
+	-- integrity checks, expected value (src) is always 0
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'90 source idx missing in new module'
+		,0
+		,count(*)
+	from iso_core.t_module_definition sd
+	where sd.moduleid = @sourcemoduleid
+	and not exists (
+		select 1
+		from iso_core.t_module_definition nd
+		where nd.moduleid = @newmoduleid
+		and nd.idx = sd.idx
+	)
+
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'91 new definition still points at source definition (ref / anc)'
+		,0
+		,count(*)
+	from iso_core.t_module_definition nd
+	where nd.moduleid = @newmoduleid
+	and (
+		nd.refmoduledefinitionid in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+		or nd.ancid in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+	)
+
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'92 new module level / view / document control points at source'
+		,0
+		,count(*)
+	from iso_core.t_module nm
+	where nm.id = @newmoduleid
+	and (
+		nm.levelcontrol in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+		or nm.viewcontrol in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+		or nm.documentcontrol in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+	)
+
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'93 new phase definition linked_control points at source'
+		,0
+		,count(*)
+	from iso_core.t_module_process_flow np
+	join iso_core.t_module_process_flow_definition x
+	on x.processflowid = np.id
+	where np.moduleid = @newmoduleid
+	and x.linked_control in (select id from iso_core.t_module_definition where moduleid = @sourcemoduleid)
+
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'94 visible / readonly / mandatory differs (desktop)'
+		,0
+		,count(*)
+	from iso_core.t_module_process_flow sp
+	join iso_core.t_module_process_flow_definition sx
+	on sx.processflowid = sp.id
+	join iso_core.t_module_definition sd
+	on sd.id = sx.moduledefinitionid
+	join iso_core.t_module_process_flow np
+	on np.moduleid = @newmoduleid
+	and np.phase_number = sp.phase_number
+	join iso_core.t_module_definition nd
+	on nd.moduleid = @newmoduleid
+	and nd.idx = sd.idx
+	join iso_core.t_module_process_flow_definition nx
+	on nx.processflowid = np.id
+	and nx.moduledefinitionid = nd.id
+	where sp.moduleid = @sourcemoduleid
+	and (
+		isnull(sx.visible, 0) <> isnull(nx.visible, 0)
+		or isnull(sx.[readonly], 0) <> isnull(nx.[readonly], 0)
+		or isnull(sx.mandatory, 0) <> isnull(nx.mandatory, 0)
+	)
+
+	insert into #check (
+		item
+		,src
+		,tgt
+	)
+	select
+		N'95 visible / readonly / mandatory differs (mobile)'
+		,0
+		,count(*)
+	from iso_core.t_module_process_flow sp
+	join iso_core.t_mobile_process_flow_definition sx
+	on sx.processflowid = sp.id
+	join iso_core.t_module_definition sd
+	on sd.id = sx.moduledefinitionid
+	join iso_core.t_module_process_flow np
+	on np.moduleid = @newmoduleid
+	and np.phase_number = sp.phase_number
+	join iso_core.t_module_definition nd
+	on nd.moduleid = @newmoduleid
+	and nd.idx = sd.idx
+	join iso_core.t_mobile_process_flow_definition nx
+	on nx.processflowid = np.id
+	and nx.moduledefinitionid = nd.id
+	where sp.moduleid = @sourcemoduleid
+	and (
+		isnull(sx.visible, 0) <> isnull(nx.visible, 0)
+		or isnull(sx.[readonly], 0) <> isnull(nx.[readonly], 0)
+		or isnull(sx.mandatory, 0) <> isnull(nx.mandatory, 0)
+	)
+
+	select
+		c.item
+		,c.src as [source]
+		,c.tgt as [new]
+		,case when c.src = c.tgt then 'OK' else 'MISMATCH' end as [status]
+	from #check c
+	order by c.item
+
+	drop table #check
+
+	return
+end
 
 -- ---------------------------------------------------------------------
 -- helper tables (built from the source module)
@@ -839,6 +1225,17 @@ end
 if @debug = 1
 begin
 	select @xml as [xml]
+
+	-- items found in the XML per section (compare with the source table counts)
+	select
+		@xml.value('count(//iso/item/definition/item)', 'int') as [definition]
+		,@xml.value('count(//iso/item/definition/item/databinding/item)', 'int') as [databinding]
+		,@xml.value('count(//iso/item/definition/item/formulacontrol/item)', 'int') as [formulacontrol]
+		,@xml.value('count(//iso/item/definition/item/property/item)', 'int') as [property]
+		,@xml.value('count(//iso/item/definition/item/attribute/item)', 'int') as [definition_attribute]
+		,@xml.value('count(//iso/item/trigger/item)', 'int') as [trigger]
+		,@xml.value('count(//iso/item/attribute/item)', 'int') as [module_attribute]
+		,@xml.value('count(//iso/item/process_flow/phase/ProcessFlowGroup)', 'int') as [process_flow_group]
 end
 
 if @debug = 0
